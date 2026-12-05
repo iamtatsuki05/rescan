@@ -416,7 +416,7 @@ def test_a_tokenizing_process_keeps_the_footers_of_as_many_files_as_it_is_told(
     monkeypatch.setattr(sources, '_read_footer', counted)
     monkeypatch.setattr(sources, '_WORKER', {})
     monkeypatch.setenv('TOKENIZERS_PARALLELISM', 'false')
-    sources._start_worker(tokenizer, 8, True, (10, 1024), frozenset(), footers=2)
+    sources._start_worker(tokenizer, 8, True, None, (10, 1024), frozenset(), footers=2)
     for path in (a, b, a, c, b, a):
         with sources._parquet(path):
             pass

@@ -161,7 +161,7 @@ transformers や torch の引数と同じ名前の引数は、その既定値を
 
 ## トークンブロック(`staticlm tokenize`)
 
-`staticlm tokenize [CONFIG] [--flag value ...]` は、`staticlm train` と同じように引数を読みます。`text_file`、`static_model_name_or_path`、`block_size`、`output_dir`、`cache_dir` が必須です。`add_special_tokens`、`keep_linebreaks`、`preprocessing_num_workers` は `staticlm train` のものと同じで、ブロックを読む run は同じ `add_special_tokens` と `block_size` を使う必要があります。`examples/config/tokenize/fineweb.yaml` と `staticlm tokenize --help` を参照してください。ディレクトリの中身と、`train_blocks` と `validation_blocks` による読み方は [training.md](training.md#トークンブロックのディレクトリ) にあります。
+`staticlm tokenize [CONFIG] [--flag value ...]` は、`staticlm train` と同じように引数を読みます。`text_file`、`static_model_name_or_path`、`block_size`、`output_dir`、`cache_dir` が必須です。`add_special_tokens`、`append_eos_token`、`keep_linebreaks`、`preprocessing_num_workers` は `staticlm train` のものと同じで、ブロックを読む run は同じ `add_special_tokens`、`append_eos_token`、`block_size` を使う必要があります。`examples/config/tokenize/fineweb.yaml` と `staticlm tokenize --help` を参照してください。ディレクトリの中身と、`train_blocks` と `validation_blocks` による読み方は [training.md](training.md#トークンブロックのディレクトリ) にあります。
 
 ## 設定ファイルの schema(`staticlm schema`)
 

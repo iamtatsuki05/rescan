@@ -42,6 +42,7 @@ from transformers import PreTrainedTokenizerBase
 from transformers.utils.versions import require_version
 
 from staticlm.parquet import SynchronousParquet
+from staticlm.special_tokens import appended_eos_token
 
 TRL_REQUIREMENT = 'trl>=1.19.0'
 """The trl of the `packing` extra in pyproject.toml."""
@@ -106,6 +107,16 @@ class DataArguments:
             'text tokens only. Score a model with the setting it was trained with.'
         ),
     ] = True
+    append_eos_token: Annotated[
+        bool,
+        Field(
+            description="Put the tokenizer's EOS token after every text, for a tokenizer that has one but does not "
+            "append it itself (GPT-2's; Llama's without add_eos_token), so that a causal language model learns to "
+            'stop. Refused when the tokenizer has no EOS, or when add_special_tokens already ends every text with a '
+            'token. Recorded with the data: in token_blocks.json of a token block directory and in the record of '
+            'train_sources.'
+        ),
+    ] = False
     block_size: Annotated[
         int | None,
         Field(
@@ -356,11 +367,19 @@ def tokenize_into_blocks(
             )
         )
 
+    function = tokenize_function
+    if args.append_eos_token:
+        # A function of its own, so that without the setting the cache key (the map's fingerprint) is unchanged.
+        eos = appended_eos_token(tokenizer, add_special_tokens)
+
+        def function(examples: dict[str, list[str]]) -> dict[str, list[list[int]]]:
+            return {'input_ids': [row + [eos] for row in tokenize_function(examples)['input_ids']]}
+
     features = Features({'input_ids': List(Value('int32'), length=block_size)})
     map_kwargs: dict[str, Any] = {}
     if not args.streaming:
         map_kwargs = {'num_proc': args.preprocessing_num_workers, 'load_from_cache_file': not args.overwrite_cache}
-    tokenized = raw.map(tokenize_function, batched=True, remove_columns=column_names, **map_kwargs)
+    tokenized = raw.map(function, batched=True, remove_columns=column_names, **map_kwargs)
     if args.packing:
         assert isinstance(tokenized, Dataset)  # packing refuses streaming
         return pack_documents(tokenized, block_size, args.packing_strategy, map_kwargs)
@@ -383,8 +402,8 @@ TOKEN_BLOCKS_INFO = 'token_blocks.json'
 
 class TokenBlocksInfo(BaseModel):
     """How the blocks of a token block directory were made, from `text_file` by `tokenize_into_blocks` with these
-    settings. `read_token_blocks` checks the vocabulary, `block_size`, `add_special_tokens` and the number of blocks
-    against the run that reads them; the rest says where they came from."""
+    settings. `read_token_blocks` checks the vocabulary, `block_size`, `add_special_tokens`, `append_eos_token` and the
+    number of blocks against the run that reads them; the rest says where they came from."""
 
     model_config = ConfigDict(extra='forbid', frozen=True)
 
@@ -395,6 +414,11 @@ class TokenBlocksInfo(BaseModel):
     vocab_sha256: str = Field(description="SHA-256 of the tokenizer's tokens in the order of their ids.")
     block_size: int = Field(description='Tokens per block.')
     add_special_tokens: bool = Field(description='Whether the special tokens were put around every text.')
+    append_eos_token: bool = Field(
+        default=False,
+        description="Whether the tokenizer's EOS token was put after every text. Written only when true, so that the "
+        'file of a directory without it is the one earlier versions wrote and read.',
+    )
     keep_linebreaks: bool = Field(description='Whether the line breaks of a .txt file were kept.')
     preprocessing_num_workers: int | None = Field(
         description='Processes that tokenized and grouped the texts; each cuts its own contiguous share of them, so '
@@ -425,7 +449,7 @@ def save_token_blocks(blocks: Dataset, info: TokenBlocksInfo, output_dir: Path) 
     for name in _data_file_names(output_dir):
         _rewrite_in_large_batches(output_dir / name, keep_old=False)
     incomplete = output_dir / f'{TOKEN_BLOCKS_INFO}.incomplete'
-    incomplete.write_text(info.model_dump_json(indent=2) + '\n')
+    incomplete.write_text(info.model_dump_json(indent=2, exclude_defaults=True) + '\n')
     incomplete.rename(output_dir / TOKEN_BLOCKS_INFO)
 
 
@@ -500,6 +524,7 @@ def _token_block_parts(
     tokenizer: PreTrainedTokenizerBase,
     block_size: int,
     add_special_tokens: bool,
+    append_eos_token: bool,
     join: bool,
 ) -> list[Dataset]:
     """The blocks of each token block directory, memory-mapped, after the checks of `read_token_blocks` (with `join`,
@@ -508,6 +533,7 @@ def _token_block_parts(
         'vocab_size': len(tokenizer),
         'vocab_sha256': vocabulary_sha256(tokenizer),
         'add_special_tokens': add_special_tokens,
+        'append_eos_token': append_eos_token,
     }
     parts = []
     for directory in directories:
@@ -645,6 +671,8 @@ def read_token_blocks(
     block_size: int,
     add_special_tokens: bool,
     count: int | None,
+    *,
+    append_eos_token: bool = False,
 ) -> Dataset:
     """The first `count` blocks (`first_blocks`) of the token block directories, concatenated in the order given and
     memory-mapped. The ids keep their small type on disk and are Python ints in the rows, as the text's blocks are.
@@ -652,10 +680,11 @@ def read_token_blocks(
     Raises:
         FileNotFoundError: A directory has no `TOKEN_BLOCKS_INFO`: it was not written by `save_token_blocks`, or
             not to the end.
-        ValueError: A directory was made with another vocabulary, block size or `add_special_tokens`, or holds
-            another number of blocks than its info says, or a block read holds an id outside the vocabulary.
+        ValueError: A directory was made with another vocabulary, block size, `add_special_tokens` or
+            `append_eos_token`, or holds another number of blocks than its info says, or a block read holds an id
+            outside the vocabulary.
     """
-    parts = _token_block_parts(directories, tokenizer, block_size, add_special_tokens, join=False)
+    parts = _token_block_parts(directories, tokenizer, block_size, add_special_tokens, append_eos_token, join=False)
     blocks = first_blocks(concatenate_datasets(parts), count)
     assert isinstance(blocks, Dataset)
     starts = np.cumsum([0, *(len(part) for part in parts)])
@@ -707,6 +736,8 @@ def read_joined_token_blocks(
     block_size: int,
     add_special_tokens: bool,
     count: int | None,
+    *,
+    append_eos_token: bool = False,
 ) -> JoinedBlocks:
     """The first `count` blocks of `block_size` tokens that joining consecutive blocks of the token block directories
     gives (`JoinedBlocks`), read in the order given.
@@ -716,7 +747,7 @@ def read_joined_token_blocks(
         ValueError: As `read_token_blocks`, or the directories hold blocks of a size that `block_size` is not a
             multiple of, or of different sizes.
     """
-    parts = _token_block_parts(directories, tokenizer, block_size, add_special_tokens, join=True)
+    parts = _token_block_parts(directories, tokenizer, block_size, add_special_tokens, append_eos_token, join=True)
     sizes = {part.features['input_ids'].length for part in parts}
     if len(sizes) > 1:
         raise ValueError(f'the token block directories hold blocks of different sizes {sorted(sizes)}; join one size')
@@ -747,4 +778,11 @@ def load_blocks(
     if split not in directories:
         raise ValueError(f'the run reads token blocks, so needs {split}_blocks for its {split} blocks')
     read = read_joined_token_blocks if args.join_token_blocks else read_token_blocks
-    return read(directories[split], tokenizer, block_size, args.add_special_tokens, count)
+    return read(
+        directories[split],
+        tokenizer,
+        block_size,
+        args.add_special_tokens,
+        count,
+        append_eos_token=args.append_eos_token,
+    )

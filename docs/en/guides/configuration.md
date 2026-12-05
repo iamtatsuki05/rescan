@@ -161,7 +161,7 @@ The research models' arguments and metrics (`noise_ratios`, `greedy`, `flow_step
 
 ## Token blocks (`staticlm tokenize`)
 
-`staticlm tokenize [CONFIG] [--flag value ...]` reads its arguments as `staticlm train` does. `text_file`, `static_model_name_or_path`, `block_size`, `output_dir` and `cache_dir` are required; `add_special_tokens`, `keep_linebreaks` and `preprocessing_num_workers` are those of `staticlm train`, and the run that reads the blocks must use the same `add_special_tokens` and `block_size`. See `examples/config/tokenize/fineweb.yaml`, `staticlm tokenize --help`, and [training.md](training.md#token-block-directories) for what the directory holds and how `train_blocks` and `validation_blocks` read it.
+`staticlm tokenize [CONFIG] [--flag value ...]` reads its arguments as `staticlm train` does. `text_file`, `static_model_name_or_path`, `block_size`, `output_dir` and `cache_dir` are required; `add_special_tokens`, `append_eos_token`, `keep_linebreaks` and `preprocessing_num_workers` are those of `staticlm train`, and the run that reads the blocks must use the same `add_special_tokens`, `append_eos_token` and `block_size`. See `examples/config/tokenize/fineweb.yaml`, `staticlm tokenize --help`, and [training.md](training.md#token-block-directories) for what the directory holds and how `train_blocks` and `validation_blocks` read it.
 
 ## Config file schema (`staticlm schema`)
 

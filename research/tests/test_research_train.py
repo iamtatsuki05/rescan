@@ -13,6 +13,7 @@ from huggingface_hub.errors import StrictDataclassClassValidationError
 from safetensors.numpy import save_file
 from transformers import AutoModel, BertTokenizer
 
+from staticlm import StaticLMForCausalLM
 from staticlm_research import ReScanDecoder, SpanLM
 from staticlm_research.train import build_trainer, check_whole_spans, fit_sample, main, train
 from staticlm_research.trainer import ResearchTrainer
@@ -51,6 +52,16 @@ def test_the_trainer_and_arguments_are_the_research_ones(train_config: dict[str,
     arguments = parse(train_config)
     assert isinstance(arguments.training_args, ResearchTrainingArguments)
     assert isinstance(build_trainer(arguments), ResearchTrainer)
+
+
+def test_a_research_model_records_no_end_token_as_before(train_config: dict[str, Any], parse: Parse) -> None:
+    # The research trainer never wrote one; runs made with it keep the generation config they had.
+    static_lm = {'model_type': 'static_lm', 'config_overrides': 'input_embedding=learned'}
+    static_lm['text_config_overrides'] = small_gpt2_overrides(n_embd=32, n_positions=8)
+    trainer = build_trainer(parse(train_config | static_lm | {'max_steps': 1}))
+
+    assert isinstance(trainer.model, StaticLMForCausalLM) and trainer.model.generation_config is not None
+    assert trainer.model.generation_config.eos_token_id is None
 
 
 def test_tiny_training_loss_goes_down(train_config: dict[str, Any], parse: Parse) -> None:

@@ -57,6 +57,7 @@ def tokenize(args: TokenizeArguments) -> TokenBlocksInfo:
         validation_file=_local_file(args.text_file, args.cache_dir),
         keep_linebreaks=args.keep_linebreaks,
         add_special_tokens=args.add_special_tokens,
+        append_eos_token=args.append_eos_token,
         block_size=args.block_size,
         preprocessing_num_workers=args.preprocessing_num_workers,
     )
@@ -71,6 +72,7 @@ def tokenize(args: TokenizeArguments) -> TokenBlocksInfo:
         vocab_sha256=vocabulary_sha256(tokenizer),
         block_size=args.block_size,
         add_special_tokens=args.add_special_tokens,
+        append_eos_token=args.append_eos_token,
         keep_linebreaks=args.keep_linebreaks,
         preprocessing_num_workers=args.preprocessing_num_workers,
         blocks=len(blocks),

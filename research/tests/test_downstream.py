@@ -13,6 +13,7 @@ from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 from staticlm import StaticLMForCausalLM
 from staticlm.models.static_lm.modeling_static_lm import INPUT_EMBEDDINGS
+from tests import tokenizer_families
 from tests.text_data import FIRST_WORD_ID, save_tokenizer
 
 lm_eval = pytest.importorskip('lm_eval')
@@ -68,6 +69,27 @@ def test_a_context_is_opened_by_cls_and_split_from_its_continuation(model_and_to
     harness = StaticLMHarnessModel(model, tokenizer, batch_size=4)
     scored = loglikelihoods(harness, [(words(7, 8), ' ' + words(9, 10)), ('', words(11, 12, 13))])
     assert scored == pytest.approx([by_hand(model, [CLS, 7, 8], [9, 10]), by_hand(model, [CLS], [11, 12, 13])])
+
+
+def test_a_context_is_opened_by_the_bos_of_a_llama_tokenizer(tmp_path: Path) -> None:
+    tokenizer = tokenizer_families.save('llama', tmp_path)
+    rows = np.random.default_rng(0).standard_normal((len(tokenizer), 8)).astype(np.float32)
+    save_file({'embeddings': rows}, tmp_path / 'model.safetensors')
+    torch.manual_seed(0)
+    model = StaticLMForCausalLM.from_model2vec(str(tmp_path), text_config=GPT2).eval()
+    harness = StaticLMHarnessModel(model, tokenizer, batch_size=4)
+    context, continuation = (tokenizer_families.word_ids(tokenizer, ids) for ids in ([1, 2], [3, 4]))
+
+    scored = loglikelihoods(harness, [('w1 w2', ' w3 w4')])
+
+    assert scored == pytest.approx([by_hand(model, [tokenizer.bos_token_id, *context], continuation)])
+
+
+def test_the_harness_needs_a_token_before_every_text(tmp_path: Path) -> None:
+    tokenizer = tokenizer_families.save('gpt2', tmp_path)
+
+    with pytest.raises(ValueError, match='puts no token before a text'):
+        StaticLMHarnessModel(None, tokenizer, batch_size=4)  # type: ignore[arg-type]
 
 
 def test_the_onnx_harness_scores_as_the_model(model_and_tokenizer: Pair, tmp_path: Path) -> None:

@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pytest
 import torch
+from datasets import Dataset
 from transformers import AutoTokenizer, GPT2Config, GPT2LMHeadModel
 
 from staticlm_research.gen_eval import (
@@ -21,6 +22,7 @@ from staticlm_research.gen_eval import (
     texts,
     unigram_entropy,
 )
+from tests import tokenizer_families
 from tests.backend.models import save_model
 from tests.text_data import save_tokenizer
 from tests.text_processors import tag
@@ -241,3 +243,29 @@ def test_a_postprocess_that_does_not_import_or_returns_no_text_is_an_error(score
         scored('--postprocess', 'no_such_module:tag')
     with pytest.raises(TypeError, match='postprocess a_length returned int; it must return the text as a str'):
         scored('--postprocess', 'tests.text_processors:a_length')
+
+
+@pytest.mark.parametrize(('family', 'start', 'end'), [('bert', 2, 3), ('llama_eos', 1, 2)])
+def test_prompts_are_cut_at_the_tokens_the_tokenizer_puts_around_a_text(
+    tmp_path: Path, family: str, start: int, end: int
+) -> None:
+    tokenizer_families.save(family, tmp_path / 'tokenizer')
+    # Block 0: a document start, then a boundary within the window; block 1: a whole window after the start.
+    blocks = [[start, 9, end, start, 9, 9, 9, 9], [9, start, 10, 11, 12, 13, 14, end]]
+    Dataset.from_dict({'input_ids': blocks}).save_to_disk(tmp_path / 'blocks')
+
+    main(
+        ['prompts', str(tmp_path / 'blocks'), str(tmp_path / 'tokenizer'), '--start', '0', '--count', '2']
+        + ['--prompt', '2', '--new', '3', '--out', str(tmp_path / 'prompts.npz')]
+    )
+
+    cut = np.load(tmp_path / 'prompts.npz')
+    assert cut['references'].tolist() == [[start, 9, 9, 9, 9], [start, 10, 11, 12, 13]]
+
+
+def test_prompts_need_a_token_before_every_text(tmp_path: Path) -> None:
+    tokenizer_families.save('gpt2', tmp_path / 'tokenizer')
+    Dataset.from_dict({'input_ids': [[1, 2, 3, 4]]}).save_to_disk(tmp_path / 'blocks')
+
+    with pytest.raises(SystemExit, match='puts no token before a text'):
+        main(['prompts', str(tmp_path / 'blocks'), str(tmp_path / 'tokenizer'), '--start', '0', '--out', 'x.npz'])

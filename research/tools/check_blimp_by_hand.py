@@ -1,6 +1,7 @@
 """Check one BLiMP paradigm scored through lm-evaluation-harness against the same accuracy computed by hand.
 
-By hand: a pair counts as right when the summed log-probability of the good sentence after [CLS] exceeds that of the
+By hand: a pair counts as right when the summed log-probability of the good sentence after the token the
+tokenizer puts before a text ([CLS]) exceeds that of the
 bad one, from the model's logits, with nothing of lm_eval but the dataset. Usage:
 
     PYTHONPATH=research python research/tools/check_blimp_by_hand.py MODEL_DIR [--paradigm anaphor_gender_agreement]
@@ -15,6 +16,7 @@ import torch
 from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from staticlm.special_tokens import text_boundary_tokens
 from staticlm_research import input_variants
 from staticlm_research.downstream import TaskSpec, evaluate
 
@@ -36,11 +38,14 @@ def main() -> None:
     model = AutoModelForCausalLM.from_pretrained(args.model_name_or_path).to(args.device).eval()
     tokenizer = AutoTokenizer.from_pretrained(args.model_name_or_path)
 
+    start = text_boundary_tokens(tokenizer).start
+    if start is None:
+        raise SystemExit(f'the tokenizer {type(tokenizer).__name__} puts no token before a text to score after')
     pairs = load_dataset('nyu-mll/blimp', args.paradigm, split='train')
     right = 0
     for pair in pairs:
         good, bad = (
-            [tokenizer.cls_token_id, *tokenizer.encode(pair[key], add_special_tokens=False)]
+            [start, *tokenizer.encode(pair[key], add_special_tokens=False)]
             for key in ('sentence_good', 'sentence_bad')
         )
         right += sentence_logprob(model, good, args.device) > sentence_logprob(model, bad, args.device)

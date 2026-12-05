@@ -1,3 +1,4 @@
+import copy
 import logging
 import os
 from functools import partial
@@ -40,6 +41,7 @@ from staticlm.models.static_lm.modeling_static_lm import (
     require_packing_support,
 )
 from staticlm.sources import SourceStream, build_sources
+from staticlm.special_tokens import appended_eos_token, text_boundary_tokens
 from staticlm.static_table import load_static_table
 from staticlm.tensor_parallel import shard_model
 from staticlm.trainer import StaticLMTrainer
@@ -131,6 +133,9 @@ class TrainingInputs(NamedTuple):
     data_collator: DataCollator
     train_dataset: Dataset | IterableDataset | JoinedBlocks | SourceStream
     eval_dataset: Dataset | IterableDataset | JoinedBlocks | None
+    end_token: int | None
+    """The id every training text ends in (`text_end_token`), for a causal model with `add_special_tokens` or
+    `append_eos_token`; else none."""
 
 
 def log_model(model: PreTrainedModel, log: logging.Logger = logger) -> None:
@@ -158,6 +163,10 @@ def build_training_inputs(
         )
     # Before tokenizing, so that a packed collator stops a tokenizer without a pad token at once.
     data_collator = build_collator(tokenizer, data_args)
+    # Before any data is read, so that texts that would end in no token stop the run at once.
+    end_token = None
+    if (data_args.add_special_tokens or data_args.append_eos_token) and model.can_generate():
+        end_token = text_end_token(tokenizer, data_args)
     block_size = resolve_block_size(
         data_args.block_size, getattr(model.config.get_text_config(), 'max_position_embeddings', None)
     )
@@ -175,7 +184,50 @@ def build_training_inputs(
     if data_args.packing:
         # The collator reads seq_lengths, which the model's forward does not take and the Trainer would drop.
         args.remove_unused_columns = False
-    return TrainingInputs(tokenizer, data_collator, train_dataset, eval_dataset)
+    return TrainingInputs(tokenizer, data_collator, train_dataset, eval_dataset, end_token)
+
+
+def text_end_token(tokenizer: PreTrainedTokenizerBase, data_args: DataTrainingArguments) -> int:
+    """The id every text of the training data ends in, on which a causal language model learns to stop: the EOS with
+    `append_eos_token`, else, with `add_special_tokens`, the id the tokenizer's template puts after a text
+    (`text_boundary_tokens`).
+
+    Raises:
+        ValueError: The texts would end in no token, so the model would never read one; the message names the
+            settings that give them one.
+    """
+    if data_args.append_eos_token:
+        return appended_eos_token(tokenizer, data_args.add_special_tokens)
+    end = text_boundary_tokens(tokenizer).end
+    if end is not None:
+        return end
+    name = type(tokenizer).__name__
+    off = 'or set add_special_tokens false to train without an end token (generation then runs to max_new_tokens)'
+    if tokenizer.eos_token_id is None:
+        raise ValueError(
+            f'the tokenizer {name} puts no token after a text and has no EOS token, so the model could not learn '
+            f'where a text ends: name one of its tokens as its EOS (tokenizer.eos_token = ...; '
+            f'tokenizer.save_pretrained(...)) and set append_eos_token true, {off}'
+        )
+    fixes = ['set append_eos_token true, which puts the EOS after every text']
+    if _appends_eos_when_told(tokenizer):
+        fixes.append('save the tokenizer with tokenizer.add_eos_token = True, after which it appends the EOS itself')
+    raise ValueError(
+        f'the tokenizer {name} has the EOS token {tokenizer.eos_token!r} (id {tokenizer.eos_token_id}) but does not '
+        f'put it after a text, so the model would never read it and could not learn to stop: {", ".join(fixes)}, '
+        f'{off}'
+    )
+
+
+def _appends_eos_when_told(tokenizer: PreTrainedTokenizerBase) -> bool:
+    # Transformers' add_eos_token rebuilds the template of a tokenizers-backed tokenizer from add_bos_token and
+    # add_eos_token alone, which drops any other token of a template; offered only where the rebuilt template keeps
+    # the start token and appends the EOS.
+    if not hasattr(type(tokenizer), 'add_eos_token'):
+        return False
+    told = copy.deepcopy(tokenizer)
+    told.add_eos_token = True
+    return text_boundary_tokens(told) == (text_boundary_tokens(tokenizer).start, tokenizer.eos_token_id)
 
 
 def check_global_batch_size(trainer: StaticLMTrainer) -> None:
@@ -207,9 +259,9 @@ def build_trainer(arguments: ParsedArguments) -> StaticLMTrainer:
     if args.tensor_parallel_size() > 1:
         model = shard_model(model, args.tensor_parallel_size(), args.device)
     inputs = build_training_inputs(model, model_args, data_args, args)
-    if data_args.add_special_tokens and model.can_generate():
-        # Every text of the training data ends in [SEP], so generate stops where the model writes one.
-        model.generation_config.eos_token_id = inputs.tokenizer.sep_token_id
+    if inputs.end_token is not None:
+        # Every text of the training data ends in this token, so generate stops where the model writes one.
+        model.generation_config.eos_token_id = inputs.end_token
     trainer = StaticLMTrainer(
         model=model,
         args=args,
@@ -266,6 +318,7 @@ def build_train_stream(
         exclude_ids=read_exclude_ids(data_args.source_exclude_ids),
         download=data_args.source_download,
         window_units=data_args.source_window_units,
+        append_eos_token=data_args.append_eos_token,
     )
 
 

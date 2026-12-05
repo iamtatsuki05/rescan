@@ -53,6 +53,7 @@ from datasets import Dataset, load_from_disk
 from transformers import PreTrainedTokenizerBase
 
 from staticlm.data import TOKEN_BLOCKS_INFO, TokenBlocksInfo, vocabulary_sha256
+from staticlm.special_tokens import appended_eos_token
 
 logger = logging.getLogger(__name__)
 
@@ -183,12 +184,15 @@ def tokenize_rows(
     add_special_tokens: bool,
     unit_rows: int = UNIT_ROWS,
     exclude: frozenset[str] = frozenset(),
+    *,
+    append_eos_token: bool = False,
 ) -> np.ndarray:
     """The blocks of unit `unit` of the local Parquet file `path`: its rows `unit * unit_rows` to `(unit + 1) *
     unit_rows`, every non-blank text of the column `text` (else the first column) tokenized, concatenated, and cut
     into blocks, the tokens after the last full block dropped. Rows whose column `id` is in `exclude` are left out
-    first."""
-    return _tokenized_unit(path, unit, tokenizer, block_size, add_special_tokens, unit_rows, exclude)[0]
+    first. With `append_eos_token`, the tokenizer's EOS follows every text (`staticlm.special_tokens.appended_eos_token`)."""
+    eos = appended_eos_token(tokenizer, add_special_tokens) if append_eos_token else None
+    return _tokenized_unit(path, unit, tokenizer, block_size, add_special_tokens, eos, unit_rows, exclude)[0]
 
 
 def _tokenized_unit(
@@ -197,6 +201,7 @@ def _tokenized_unit(
     tokenizer: PreTrainedTokenizerBase,
     block_size: int,
     add_special_tokens: bool,
+    eos: int | None,
     unit_rows: int,
     exclude: frozenset[str],
 ) -> tuple[np.ndarray, tuple[str, ...]]:
@@ -233,6 +238,8 @@ def _tokenized_unit(
     encoded = tokenizer(
         texts, add_special_tokens=add_special_tokens, return_attention_mask=False, return_token_type_ids=False
     )['input_ids']
+    if eos is not None:
+        encoded = [[*text, eos] for text in encoded]
     ids = np.fromiter((token for text in encoded for token in text), dtype=id_dtype(len(tokenizer)))
     return ids[: len(ids) // block_size * block_size].reshape(-1, block_size), dropped
 
@@ -313,6 +320,7 @@ def _start_worker(
     tokenizer: PreTrainedTokenizerBase,
     block_size: int,
     special: bool,
+    eos: int | None,
     units: tuple[int, int],
     exclude: frozenset[str],
     footers: int,
@@ -320,7 +328,13 @@ def _start_worker(
     # One thread a process: the processes are the parallelism.
     os.environ['TOKENIZERS_PARALLELISM'] = 'false'
     _WORKER.update(
-        tokenizer=tokenizer, block_size=block_size, special=special, units=units, exclude=exclude, directories={}
+        tokenizer=tokenizer,
+        block_size=block_size,
+        special=special,
+        eos=eos,
+        units=units,
+        exclude=exclude,
+        directories={},
     )
     # Every process reads every source, and a FineWeb footer takes about 10 MB parsed: keep one per source (the file
     # it is reading) and one more (the next file of a source that just moved on), so that memory does not grow as the
@@ -334,12 +348,12 @@ def _unit_blocks(path: str, directory: bool, unit: int) -> tuple[np.ndarray, tup
     """The blocks of a unit and the ids its exclusion list left out (none from a token block directory)."""
     unit_rows, unit_blocks = _WORKER['units']
     if not directory:
-        tokenizer, block_size, special = _WORKER['tokenizer'], _WORKER['block_size'], _WORKER['special']
+        tokenizer, block_size, special, eos = (_WORKER[key] for key in ('tokenizer', 'block_size', 'special', 'eos'))
         if not _is_remote(path):
-            return _tokenized_unit(path, unit, tokenizer, block_size, special, unit_rows, _WORKER['exclude'])
+            return _tokenized_unit(path, unit, tokenizer, block_size, special, eos, unit_rows, _WORKER['exclude'])
         return _retried(
             f'unit {unit} of {path}',
-            lambda: _tokenized_unit(path, unit, tokenizer, block_size, special, unit_rows, _WORKER['exclude']),
+            lambda: _tokenized_unit(path, unit, tokenizer, block_size, special, eos, unit_rows, _WORKER['exclude']),
         )
     directories: dict[str, Dataset] = _WORKER['directories']
     if path not in directories:
@@ -353,11 +367,13 @@ def is_block_directory(path: str) -> bool:
     return not _is_remote(path) and (Path(path) / TOKEN_BLOCKS_INFO).is_file()
 
 
-def check_block_directory(path: str, tokenizer: PreTrainedTokenizerBase, block_size: int, special: bool) -> int:
+def check_block_directory(
+    path: str, tokenizer: PreTrainedTokenizerBase, block_size: int, special: bool, *, append_eos_token: bool = False
+) -> int:
     """The blocks of the token block directory `path`, after the checks of `staticlm.data.read_token_blocks`.
 
     Raises:
-        ValueError: It was made with another vocabulary, block size or `add_special_tokens`.
+        ValueError: It was made with another vocabulary, block size, `add_special_tokens` or `append_eos_token`.
     """
     info = TokenBlocksInfo.model_validate_json((Path(path) / TOKEN_BLOCKS_INFO).read_text())
     expected = {
@@ -365,6 +381,7 @@ def check_block_directory(path: str, tokenizer: PreTrainedTokenizerBase, block_s
         'vocab_sha256': vocabulary_sha256(tokenizer),
         'block_size': block_size,
         'add_special_tokens': special,
+        'append_eos_token': append_eos_token,
     }
     wrong = [
         f'{key} {getattr(info, key)!r} where the run has {value!r}'
@@ -528,6 +545,8 @@ class SourceStream(torch.utils.data.IterableDataset[dict[str, np.ndarray]]):
             the row groups of each unit over the network (fsspec), with no disk, as many sources need.
         on_exhausted: When all the files of a source are read: `error` fails the run; `repeat` reads them again, as
             the next epoch, whose windows are shuffled anew.
+        append_eos_token: Put the tokenizer's EOS after every text of the Parquet files
+            (`staticlm.special_tokens.appended_eos_token`); token block directories must have been made with the same setting.
 
     Read it in one process, with `num_workers=0`: it runs processes of its own.
     """
@@ -547,6 +566,7 @@ class SourceStream(torch.utils.data.IterableDataset[dict[str, np.ndarray]]):
         exclude_ids: frozenset[str] = frozenset(),
         download: bool = True,
         window_units: int = WINDOW_UNITS,
+        append_eos_token: bool = False,
     ) -> None:
         super().__init__()
         if not sources:
@@ -555,6 +575,8 @@ class SourceStream(torch.utils.data.IterableDataset[dict[str, np.ndarray]]):
             raise ValueError(f'on_exhausted must be one of {ON_EXHAUSTED}, got {on_exhausted!r}')
         self.sources = list(sources)
         self.tokenizer, self.block_size, self.add_special_tokens = tokenizer, block_size, add_special_tokens
+        self.append_eos_token = append_eos_token
+        self.eos = appended_eos_token(tokenizer, add_special_tokens) if append_eos_token else None
         self.seed, self.total_blocks, self.record_dir = seed, total_blocks, record_dir
         self.workers, self.on_exhausted = workers, on_exhausted
         self.cache_dir = cache_dir
@@ -570,7 +592,9 @@ class SourceStream(torch.utils.data.IterableDataset[dict[str, np.ndarray]]):
         for source in self.sources:
             for path in source.files:
                 if is_block_directory(path):
-                    self.directories[path] = check_block_directory(path, tokenizer, block_size, add_special_tokens)
+                    self.directories[path] = check_block_directory(
+                        path, tokenizer, block_size, add_special_tokens, append_eos_token=append_eos_token
+                    )
                 elif not path.endswith('.parquet'):
                     raise ValueError(f'source {source.name}: {path} is neither a .parquet file nor a token block dir')
         if self.exclude_ids and self.directories:
@@ -580,7 +604,7 @@ class SourceStream(torch.utils.data.IterableDataset[dict[str, np.ndarray]]):
 
     def record(self) -> dict[str, Any]:
         """What fixes the blocks and their order: the sources, the budget and the settings."""
-        return {
+        record = {
             'sources': [asdict(source) for source in self.sources],
             'seed': self.seed,
             'total_blocks': self.total_blocks,
@@ -592,12 +616,13 @@ class SourceStream(torch.utils.data.IterableDataset[dict[str, np.ndarray]]):
             'unit_blocks': UNIT_BLOCKS,
             'window_units': self.window_units,
             'numpy': np.__version__,
-        } | (
-            # Only when given, so that the records of runs without one stay valid.
-            {'exclude_ids': len(self.exclude_ids), 'exclude_ids_sha256': _ids_sha256(self.exclude_ids)}
-            if self.exclude_ids
-            else {}
-        )
+        }
+        # Only when given, so that the records of runs without them stay valid.
+        if self.exclude_ids:
+            record |= {'exclude_ids': len(self.exclude_ids), 'exclude_ids_sha256': _ids_sha256(self.exclude_ids)}
+        if self.append_eos_token:
+            record['append_eos_token'] = True
+        return record
 
     def excluded_documents(self) -> dict[str, int]:
         """The listed ids each source held in the units tokenized so far, each counted once: the units read ahead
@@ -686,6 +711,7 @@ class SourceStream(torch.utils.data.IterableDataset[dict[str, np.ndarray]]):
                     self.tokenizer,
                     self.block_size,
                     self.add_special_tokens,
+                    self.eos,
                     (UNIT_ROWS, UNIT_BLOCKS),
                     self.exclude_ids,
                     len(self.sources) + 1,

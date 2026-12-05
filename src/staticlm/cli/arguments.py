@@ -647,6 +647,13 @@ class TokenizeArguments:
     add_special_tokens: Annotated[
         bool, Field(description='Put the special tokens of the tokenizer around every text, as in staticlm train.')
     ] = True
+    append_eos_token: Annotated[
+        bool,
+        Field(
+            description="Put the tokenizer's EOS token after every text, as in staticlm train; recorded in "
+            'token_blocks.json.'
+        ),
+    ] = False
     keep_linebreaks: Annotated[bool, Field(description='Keep the line breaks of a .txt file (one text per line).')] = (
         True
     )

@@ -7,7 +7,8 @@ Trainer's evaluation steps and logs the scores beside the dev loss. Needs the `d
 lm_eval's `hf` model does not score a StaticLM correctly as it is: the tokenizer of the static models is a BERT
 tokenizer with neither a BOS nor an EOS token, so lm_eval's default encoding wraps every context in [CLS] ... [SEP] and
 then splits context from continuation at the wrong token. `StaticLMHarnessModel` encodes without special tokens and
-opens every context with [CLS], as every training document opens.
+opens every context with the token the tokenizer puts before a text (`staticlm.special_tokens.text_boundary_tokens`: [CLS] for
+these tokenizers, the BOS of a Llama one), as every training document opens.
 """
 
 import argparse
@@ -40,6 +41,7 @@ from transformers import (
 import staticlm  # noqa: F401  registers static_lm with the Auto classes
 import staticlm_research  # noqa: F401  and the research models
 from staticlm.backend.onnx import OnnxBackend
+from staticlm.special_tokens import text_boundary_tokens
 from staticlm_research import input_variants
 from staticlm_research.scored_steps import doubling_steps
 
@@ -107,22 +109,27 @@ SUITES: dict[str, tuple[TaskSpec, ...]] = {
 
 
 class StaticLMHarnessModel(HFLM):
-    """lm_eval's `hf` model for a causal model whose documents open with [CLS] and that has no BOS or EOS token.
+    """lm_eval's `hf` model for a causal model whose documents open with the token the tokenizer puts before a text
+    ([CLS] for the static models' tokenizers).
 
     Text is encoded without special tokens; a context, and the empty context of a sentence scored alone, is opened by
-    [CLS]; a rolling log-likelihood (perplexity) scores every token of the text after [CLS].
+    that token; a rolling log-likelihood (perplexity) scores every token of the text after it.
     """
 
     def __init__(self, model: PreTrainedModel, tokenizer: PreTrainedTokenizerBase, batch_size: int) -> None:
-        if tokenizer.cls_token_id is None:
-            raise ValueError('the tokenizer has no [CLS] token to open the contexts with')
+        start = text_boundary_tokens(tokenizer).start
+        if start is None:
+            raise ValueError(
+                f'the tokenizer {type(tokenizer).__name__} puts no token before a text, so no token opens the '
+                'contexts as one opened every training document'
+            )
         super().__init__(
             pretrained=model,
             tokenizer=tokenizer,
             backend='causal',
             batch_size=batch_size,
             add_bos_token=False,
-            prefix_token_id=tokenizer.cls_token_id,
+            prefix_token_id=start,
         )
 
         self.pairs = 0

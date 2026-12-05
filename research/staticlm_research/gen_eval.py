@@ -5,8 +5,9 @@ family, and the scores that define "equal quality".
     python -m staticlm_research.gen_eval sample MODEL --prompts prompts.npz --out samples.npz [--tau 0.9 | --calls 2]
     python -m staticlm_research.gen_eval score samples.npz TOKENIZER --judge gpt2-large --family_judge P1_S7 > s.json
 
-Prompts: in each token block from `--start` on (negative: from the end), the first document start (`[CLS]`) followed
-by `prompt + new` tokens with no other document boundary; its first `prompt` tokens are the prompt, the rest the
+Prompts: in each token block from `--start` on (negative: from the end), the first document start (the token the
+tokenizer puts before a text, `[CLS]` for the static models') followed by `prompt + new` tokens with no other document
+boundary; its first `prompt` tokens are the prompt, the rest the
 reference. Sampling: a model whose config records `block_diffusion_size` (`ResearchTrainer`) decodes by
 `block_sampler.block_generate` with its commit rule; any other causal StaticLM by `block_sampler.ar_generate`; both
 from the softmax in float64 at `--temperature`, nucleus `--top_p`, the same draws for the same `--seed`. Scores
@@ -39,6 +40,7 @@ from staticlm.cli.arguments import import_function
 from staticlm.evaluation import bootstrap_interval
 from staticlm.generator import Postprocess, TorchBackend
 from staticlm.models.static_lm.modeling_static_lm import StaticLMForCausalLM
+from staticlm.special_tokens import text_boundary_tokens
 from staticlm_research.block_sampler import Commit, TorchDenoiser, ar_generate, block_generate
 
 
@@ -247,7 +249,10 @@ def prompts(args: argparse.Namespace) -> None:
     blocks = load_from_disk(args.blocks).with_format('numpy')
     start = args.start if args.start >= 0 else len(blocks) + args.start
     rows = np.asarray(blocks[start:]['input_ids'])
-    windows = document_windows(rows, tokenizer.cls_token_id, {tokenizer.sep_token_id}, args.prompt + args.new)
+    opening, end = text_boundary_tokens(tokenizer)
+    if opening is None:
+        raise SystemExit(f'the tokenizer {type(tokenizer).__name__} puts no token before a text to find documents by')
+    windows = document_windows(rows, opening, set() if end is None else {end}, args.prompt + args.new)
     if len(windows) < args.count:
         raise SystemExit(f'only {len(windows)} windows of {args.prompt + args.new} tokens from block {start} on')
     windows = windows[: args.count]

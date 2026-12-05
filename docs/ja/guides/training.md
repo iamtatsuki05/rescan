@@ -13,7 +13,7 @@ optimizer の 1 step で見るトークン数は `per_device_train_batch_size x 
 `staticlm train` と `staticlm eval` は、transformers の example script `run_clm.py` と `run_mlm.py`(v4.55.0)と同じ手順と引数名でテキストを準備します([configuration.md](configuration.md#各引数の説明の参照先) を参照)。
 
 1. `datasets.load_dataset` がテキストを読みます。読む先は、`dataset_name`(と `dataset_config_name`)で指定する Hub の id かローカルのディレクトリ、または `train_file` と `validation_file` のファイルです(`.txt` は 1 行が 1 テキスト。`.csv`、`.json`、`.parquet` は `text` 列、なければ最初の列)。ローカルのパスも `hf://` のパスも使えます。validation の split がないときは、train の split の先頭 `validation_split_percentage` %(5)を validation に回します。
-2. `static_model_name_or_path` の tokenizer(`AutoTokenizer`)が各テキストをトークン化し、`add_special_tokens: true`(既定)のときは前後に特殊トークンを付けます。potion の tokenizer では、各テキストの前が `[CLS]`(id 2)、後ろが `[SEP]`(id 3)です。
+2. `static_model_name_or_path` の tokenizer(`AutoTokenizer`)が各テキストをトークン化し、`add_special_tokens: true`(既定)のときは前後に特殊トークンを付けます。付けるのは tokenizer 自身の template が足すもので、`tokenizer(text)` と同じです。potion の tokenizer では各テキストの前が `[CLS]`(id 2)、後ろが `[SEP]`(id 3)です。Llama の tokenizer では前に BOS が付き、GPT-2 の tokenizer では何も付きません。`append_eos_token: true` にすると、さらに各テキストの後ろに tokenizer の EOS を付けます([テキストの終わり](#テキストの終わり)を参照)。
 3. `group_texts` が 1,000 テキストずつの batch ごとにトークンを連結し、`block_size` トークン(既定値かつ上限は、モデルの Transformer の `max_position_embeddings`)のブロックに切ります。ブロックは 2 つのテキストの境目をまたぐことがあります。各 batch の最後の完全なブロックより後ろのトークンは捨てます。
 4. Trainer はブロックを epoch ごとに新しいランダムな順(`seed` で決まる)で読みます。epoch 数は `num_train_epochs` で決まります。`max_steps` を指定するとそちらが優先され、ブロックを読み切ると Trainer が次の epoch を始めます。`max_train_samples` と `max_eval_samples` は先頭のブロックだけを残します。
 
@@ -33,6 +33,19 @@ optimizer の 1 step で見るトークン数は `per_device_train_batch_size x 
 捨てる余りの量は、テキストが 1,000 個ずつの batch にどう分かれるかで変わります(`preprocessing_num_workers` もテキストをその数の連続した shard に分けるので影響します)。平均すると 1 batch あたり半ブロックを捨てます。FineWeb の 1,048,581 文書(約 706M トークン)のファイルなら、約 1,049 batch x 256 = 270k トークン、つまりトークンの 0.04% です(見積もり。先頭 20,000 文書の標本では、1 batch あたり平均 320 トークンを捨てました)。以前のパイプラインはファイル全体を 1 本に連結してから切っていたので、捨てるのは 512 トークン未満でした。
 
 以前の `train_windows: random`(一様にランダムな位置から重複を許して窓を取る)はなくなり、代わりの機能もありません。ブロックは各 batch の中で `block_size` の倍数の位置から始まり、1 epoch で各ブロックを 1 回ずつ読みます。
+
+### テキストの終わり
+
+因果言語モデルが生成を止めることを学ぶのは、学習データの各テキストが何かのトークンで終わっているときだけです。`staticlm train` はそのトークンを、tokenizer がテキストの前後に実際に付けるものから決めます。特殊トークンの名前からは決めません。名前と実際は一致しないことがあるからです。BERT の tokenizer は EOS を持たず、テキストを `[SEP]` で終えます。GPT-2 の tokenizer は EOS を持っていても何も付けません。Llama の tokenizer が EOS を付けるのは、`add_eos_token=True` で作ったときだけです。`tokenizer.json` から読んだ tokenizer(保存した Llama の tokenizer はこう読まれます)で `tokenizer.add_eos_token = True` にすると、template を `add_bos_token` から作り直します。読んだ tokenizer ではこれが false なので、BOS が落ちます。
+
+| tokenizer | テキストの前後 | モデルが学ぶ終了トークン |
+|---|---|---|
+| BERT WordPiece(potion) | `[CLS] text [SEP]` | `[SEP]` |
+| `add_eos_token=True` で作った Llama、T5 | `<s> text </s>`、`text </s>` | `</s>` |
+| GPT-2、既定の Llama | `text`、`<s> text` | なし。下のとおり止めます |
+| GPT-2 か Llama で `append_eos_token: true` | `text <eos>`、`<s> text </s>` | EOS |
+
+`add_special_tokens: true` で、テキストがどのトークンでも終わらない因果言語モデルを学習しようとすると、データを読む前に止めます。エラーには設定方法を書きます。1 つ目は `append_eos_token: true` で、各テキストの後ろに tokenizer の EOS を付けます。2 つ目は `tokenizer.add_eos_token = True` にして tokenizer を保存し直す方法です。これは、その設定で開始トークンを落とさずに EOS を付けられる tokenizer(GPT-2 のもの)のときだけ示します。3 つ目は `add_special_tokens: false` で、終了トークンなしで学習します。その場合、生成は `max_new_tokens` まで続きます。`append_eos_token` は、EOS を持たない tokenizer(potion の tokenizer)と、`add_special_tokens` ですでに各テキストが何かのトークンで終わるときには使えません。この設定はデータと一緒に記録します。token ブロックのディレクトリでは `token_blocks.json`、`train_sources` では学習の記録に書きます。書くのは true のときだけなので、この設定なしで作ったディレクトリのファイルは、以前の版が書き、読めるものと同じです。
 
 ### キャッシュとオフラインのノード
 
@@ -58,7 +71,7 @@ staticlm tokenize examples/config/tokenize/fineweb.yaml \
 staticlm train examples/config/train/lm_baseline_fineweb_blocks.yaml
 ```
 
-中身は、上の手順 1〜3 が同じ `static_model_name_or_path`、`block_size`、`add_special_tokens`、`keep_linebreaks`、`preprocessing_num_workers` でファイル全体から切るブロックです。ファイル全体を入れるのは、`validation_file` を指定したときに `staticlm train` が `train_file` を読むのと同じです。`validation_file` がなければ、`staticlm train` は先頭の 5% を validation に回します。ディレクトリの形は `datasets.Dataset.save_to_disk` が書くもので、`input_ids` の列が 1 つあり、各行が `block_size` 個の id を持ちます。id は語彙が収まる最小の符号なし整数型で保存します(potion の tokenizer の 29,528 トークンなら uint16)。最後に `token_blocks.json` を書きます。ここには、テキストのファイル、static なモデル、語彙の大きさとそのトークン列の SHA-256、設定、ブロック数を記録します。FineWeb の `000_00000.parquet` の先頭 19,990 文書(512 トークンのブロック 26,726 個、13.7M トークン)では、ディレクトリは 1 トークンあたり 2.0 バイトでした。テキストで学習したときに残る `datasets` のキャッシュは 12.6 バイトです。
+中身は、上の手順 1〜3 が同じ `static_model_name_or_path`、`block_size`、`add_special_tokens`、`append_eos_token`、`keep_linebreaks`、`preprocessing_num_workers` でファイル全体から切るブロックです。ファイル全体を入れるのは、`validation_file` を指定したときに `staticlm train` が `train_file` を読むのと同じです。`validation_file` がなければ、`staticlm train` は先頭の 5% を validation に回します。ディレクトリの形は `datasets.Dataset.save_to_disk` が書くもので、`input_ids` の列が 1 つあり、各行が `block_size` 個の id を持ちます。id は語彙が収まる最小の符号なし整数型で保存します(potion の tokenizer の 29,528 トークンなら uint16)。最後に `token_blocks.json` を書きます。ここには、テキストのファイル、static なモデル、語彙の大きさとそのトークン列の SHA-256、設定、ブロック数を記録します。FineWeb の `000_00000.parquet` の先頭 19,990 文書(512 トークンのブロック 26,726 個、13.7M トークン)では、ディレクトリは 1 トークンあたり 2.0 バイトでした。テキストで学習したときに残る `datasets` のキャッシュは 12.6 バイトです。
 
 `cache_dir` には、`datasets` の Arrow ファイルとキャッシュ(この標本で 1 トークンあたり 14.6 バイト)と、static なモデルの tokenizer と `hf://` のファイルのダウンロード(`cache_dir/hub`)が入ります。インターネットにつながらないノードでは、先にそこへダウンロードしておいてください。`HF_DATASETS_CACHE` にも Hub のキャッシュにも書かず、`output_dir` には結果だけを書きます。`cache_dir` はノードのローカルディスクに置き、終わったら消してください。`output_dir` は存在しないか、空でなければなりません。
 
@@ -66,7 +79,7 @@ staticlm train examples/config/train/lm_baseline_fineweb_blocks.yaml
 
 - テキストを読んだり切ったりする引数は、一緒に指定すると拒否します。`dataset_name`、`dataset_config_name`、`train_file`、`validation_file`、`validation_split_percentage`、`keep_linebreaks`、`streaming`、`preprocessing_num_workers`、`overwrite_cache`、`packing` です。packing には切る前のテキストが必要で、ブロックはもうそうではありません。streaming は、すでに memory map で読めるものを読み直すだけです。
 - `train_blocks` で学習し、学習中に評価する run には `validation_blocks` が必要です。
-- ディレクトリに `token_blocks.json` がないとき、記録と違う数のブロックがあるとき、run と違う語彙、`block_size`、`add_special_tokens` で作られたときは、学習や採点の前に止まります。`block_size` を指定しなければモデルの `max_position_embeddings` になるので、それより短いブロックのディレクトリには、その長さを `block_size` に指定してください。
+- ディレクトリに `token_blocks.json` がないとき、記録と違う数のブロックがあるとき、run と違う語彙、`block_size`、`add_special_tokens`、`append_eos_token` で作られたときは、学習や採点の前に止まります。語彙はトークンの並びで照合します。トークンを変えずに tokenizer の template だけを変えた場合(`add_eos_token=True` で保存し直したときなど)は記録に残らないので、ディレクトリを作り直してください。`block_size` を指定しなければモデルの `max_position_embeddings` になるので、それより短いブロックのディレクトリには、その長さを `block_size` に指定してください。
 - 読むブロックに語彙の外の id があるときも止まります。調べるのは `max_train_samples` で残すブロックだけです。
 - この確認のために全ブロックを読むと、起動のたびに時間がかかります。512 のディレクトリ 74 個、45.2B トークン(84 GiB、ネットワーク上の volume)では、page cache に何もないとき 286 秒、全部あるとき 10 秒でした。ディレクトリを開くのにも別に 152 秒と 8 秒かかりました。そこで `staticlm tokenize` は、書いたブロックを一度だけ読み、最大の id を各 Arrow ファイルの大きさと更新時刻とともに `token_blocks_verified.json` に書きます。run はブロックを読まず、ここから最大の id を取ります。記録があるときは、`max_train_samples` で残すブロックだけでなく、ディレクトリの全ブロックで判定します。記録の後にデータファイルの大きさか更新時刻が変わったディレクトリでは、run が止まり、記録を書き直すコマンドを表示します。更新時刻をナノ秒まで保つコピー(`cp -a`、3.1 以降の `rsync -a`)なら記録はそのまま使えますが、`cp -r` では使えません。読めない記録でも run は止まります。以前の版で書いたディレクトリには `staticlm.data.verify_token_blocks(directory)` で記録を書けます。記録がなければ、これまでどおりブロックを読みます。
 - ディレクトリを開くときは、Arrow ファイルの record batch ごとにヘッダを読みます。`save_to_disk` は 1,000 行ずつの batch で書くので、FineWeb の 1 ファイル(139 万ブロック)では 1,392 個になります。ネットワーク上の volume で何も cache にないとき、1 ディレクトリ 2.55 秒かかりました。10 万行ずつの batch なら 0.05 秒です。そこで `staticlm tokenize` は、記録を書く前にファイルを 10 万行ずつの batch で書き直します(`BATCH_ROWS`)。以前の版で書いたディレクトリは、`staticlm.data.compact_token_blocks(directory)` で同じように書き直せます。行は変わりません。古いファイルは `<name>.uncompacted` として新しいファイルの横に残し、そのパスを返します。NFS では、上書きの rename をしたファイルはどのノードからも消えるので、書き直す前から動いている run がそのディレクトリを読まなくなってから消してください。有効な記録があれば、ファイルを 1 つ書き直すたびに記録を更新します。記録がなければ、最後に全ブロックを読んで記録を書きます。
@@ -322,7 +335,7 @@ Trainer 自身の数え方を使わないのは、micro-batch ごとに `.item()
 
 `staticlm train` は、学習したモデルを transformers の `run_clm.py` と同じく `output_dir` の直下に、Trainer の `checkpoint-*` のディレクトリと並べて保存します。中身は `config.json`、`generation_config.json`、`model.safetensors`、static なモデルの tokenizer、model card の `README.md` です。`push_to_hub: true` なら、学習の最後に Trainer がこのディレクトリを `hub_model_id` に上げます。
 
-- 学習は tokenizer の pad token(potion では `[PAD]`、id 0)を Transformer の config と `generation_config.json` に書きます。`generate` と `pipeline` はここから読み、Trainer が揃えたことを知らせる警告も出なくなります。`add_special_tokens: true`(既定)では因果言語モデルは各テキストを `[SEP]` で終えることを学ぶので、`staticlm train` は `[SEP]` の id を `generation_config.eos_token_id` に書き、`generate` はそこで止まります。`false` では書きません。
+- 学習は tokenizer の pad token(potion では `[PAD]`、id 0)を Transformer の config と `generation_config.json` に書きます。`generate` と `pipeline` はここから読み、Trainer が揃えたことを知らせる警告も出なくなります。因果言語モデルは、データの各テキストが終わるトークン([テキストの終わり](#テキストの終わり))でテキストを終えることを学びます。そこで `staticlm train` はその id を `generation_config.eos_token_id` に書き、`generate` はそこで止まります。potion では `[SEP]`(id 3)です。`add_special_tokens: false` で `append_eos_token` もないときは書きません(tokenizer が EOS を持っていれば、transformers と同じく Trainer がそれを足します)。
 - StaticLM のどのモデルも、`save_pretrained` は model card の `README.md` を書きます。ただし Trainer の checkpoint(`checkpoint-*`)には書きません。`staticlm train` と `Trainer.push_to_hub` が呼ぶ `StaticLMTrainer.create_model_card` は、学習の引数(学習率、batch の大きさ、step 数、optimizer、schedule とその引数、`bf16`)と、最後の学習・評価の loss をそれぞれの step と一緒に書きます。`load_best_model_at_end` では、重みを保存した最良の step の評価を書きます。StaticLM が書いた card はそのことを示す HTML のコメントで始まり、StaticLM が置き換えるのはその card だけです。コメントを消すか自分の `README.md` を書けば、`save_pretrained` も Trainer(再開した run も含む)も置き換えません。学習の引数と結果を書くのは `StaticLMTrainer.create_model_card` だけです。学習したモデルを読み込んで同じディレクトリに `save_pretrained` で保存し直すと、card はそれらの無い基本の card に戻ります。
 - 使い方の例は、`hub_model_id` があればそれを使い、無ければ `<hub id or directory>` と書いて置き換えるよう促します。題名は、与えたディレクトリの最後の名前です。どの card にも path は入りません。ローカルの static なモデルやデータセットは metadata に載せず、ローカルの表は SHA-256 だけで示します。
 - card の metadata は `library_name: staticlm`、task(`pipeline_tag`: `text-generation`、`fill-mask`、`feature-extraction`)、Hub から読んだ表なら `base_model` です。大きさは 2 つ書きます。学習するパラメータ数(`num_parameters()`)と、重みのファイルにある値の数です。後者は Hub がモデルの大きさとして示す数で、固定した static な表も数えます。
