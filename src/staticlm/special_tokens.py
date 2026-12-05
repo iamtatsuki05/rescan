@@ -3,7 +3,12 @@ generation and evaluation."""
 
 from typing import NamedTuple
 
-from transformers import PreTrainedTokenizerBase
+from transformers import PreTrainedConfig, PreTrainedTokenizerBase
+
+TEXT_START_TOKEN_ID = 'text_start_token_id'
+"""The field of a causal model's config (`config.json`) in which `staticlm train` records the id every training text
+began with, or null where the texts began with no special token. A prompt is given the same start (`prompt_start_ids`).
+Not in the generation config, whose unknown fields transformers drops on loading one made from the model's config."""
 
 
 class TextBoundaryTokens(NamedTuple):
@@ -58,3 +63,31 @@ def appended_eos_token(tokenizer: PreTrainedTokenizerBase, add_special_tokens: b
             f'tokenizer {name} already ends every text with id {end}: leave append_eos_token false'
         )
     return int(tokenizer.eos_token_id)
+
+
+def prompt_start_ids(
+    config: PreTrainedConfig | None, tokenizer: PreTrainedTokenizerBase, add_start_token: bool | None
+) -> list[int]:
+    """The ids to put before a prompt, so that the model reads it as its training texts began: with `add_start_token`
+    unset, what the model's config records (`TEXT_START_TOKEN_ID`); `True`, the token the tokenizer puts before a
+    text; `False`, none.
+
+    Raises:
+        ValueError: `add_start_token` is unset and the config records nothing (a model trained before the record, or
+            by another trainer), or it is `True` and the tokenizer puts no token before a text.
+    """
+    if add_start_token is None:
+        if config is None or not hasattr(config, TEXT_START_TOKEN_ID):
+            raise ValueError(
+                f"the model's config records no {TEXT_START_TOKEN_ID}, so it is unknown whether the training texts "
+                'began with a start token: pass add_start_token true if the model was trained with add_special_tokens '
+                'true, false if with false'
+            )
+        recorded = getattr(config, TEXT_START_TOKEN_ID)
+        return [] if recorded is None else [int(recorded)]
+    if not add_start_token:
+        return []
+    start = text_boundary_tokens(tokenizer).start
+    if start is None:
+        raise ValueError(f'add_start_token: the tokenizer {type(tokenizer).__name__} puts no token before a text')
+    return [start]

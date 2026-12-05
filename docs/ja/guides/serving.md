@@ -48,7 +48,7 @@ chat の endpoint はありません。対象は chat template を持たない�
 
 `temperature`、`top_p`、`top_k` をどれも指定しなければ、`generate` と同じく checkpoint の generation config に従います。`do_sample` を指定していなければ greedy です。既定で temperature 1 の sampling をする OpenAI の API とはここが違います。
 
-各 choice の `text` は、新しいトークンが decode した prompt に加える文字列です。特殊トークンを除くので、終了トークンも含みません。prompt を decode した文字列に `text` を続けると全体を decode した文字列になり、WordPiece の tokenizer でも空白や単語の断片のつながりが保たれます。`finish_reason` は、終了トークン(`generation_config.eos_token_id`)が出たら `stop`、`max_tokens` に達したら `length` です。`usage` は prompt のトークンを prompt ごとに 1 回数え、新しいトークンは全 choice の分を終了トークンも含めて数えます。prompt のリストや 2 以上の `n` では、`choices[i * n + j]` が `i` 番目の prompt の `j` 番目の completion です。トークン数が同じ行は 1 つの batch として `generate` に渡します。
+各 choice の `text` は、新しいトークンが decode した prompt に加える文字列です。特殊トークンを除くので、終了トークンも含みません。prompt を decode した文字列に `text` を続けると全体を decode した文字列になり、WordPiece の tokenizer でも空白や単語の断片のつながりが保たれます。`finish_reason` は、終了トークン(`generation_config.eos_token_id`)が出たら `stop`、`max_tokens` に達したら `length` です。モデルは各 prompt を、学習の各テキストの先頭にあったトークン(特殊トークン付きで学習した potion のモデルでは `[CLS]`)に続けて読みます。どのトークンかはモデルの `config.json` の記録に従います。記録がないモデルには `--add_start_token true` か `false` を指定してください([生成のガイド](generation.md#前処理と後処理を入れた文字列の生成)を参照)。`usage` は prompt のトークンをそのトークンも含めて prompt ごとに 1 回数え、新しいトークンは全 choice の分を終了トークンも含めて数えます。prompt のリストや 2 以上の `n` では、`choices[i * n + j]` が `i` 番目の prompt の `j` 番目の completion です。トークン数が同じ行は 1 つの batch として `generate` に渡します。
 
 サーバが実装していない field は、無視せず、名前を挙げて 400 で拒否します。`stream`、`logprobs`、`stop`、`echo`、`suffix`、`best_of`、`logit_bias`、`presence_penalty`、`frequency_penalty`、`stream_options`、`user` と、OpenAI にない field です。ただし、何も変えない値(`null`、`false`、`0`、`best_of` の `1`、`logit_bias` の `{}`)なら受け付けます。すべての field を送るクライアントがあるからです。エラーは OpenAI と同じ形 `{"error": {"message": ..., "type": ...}}` です。
 
@@ -79,7 +79,7 @@ staticlm serve outputs/lm_static --preprocess my_processors:as_question --postpr
 
 サーバは引数を読む時点で、モデルを読み込む前に、これらを import します。値が `module:function` の形でない(function はモジュール直下の名前で、モジュール内のクラスの属性は指定できません)、モジュールが見つからないか import の途中で失敗する、指定した名前が関数でない、のいずれかなら、その引数の名前を挙げたエラーで止まります。モジュールが見つからないときは、そのディレクトリを `PYTHONPATH` に入れてください(サーバは作業ディレクトリを自分では探しません)。関数は、既定の `max_running_requests` でも複数のスレッドから同時に呼ばれるので、そうした呼び方に耐える作りにしてください。
 
-import したモジュールのコードは、サーバのプロセスでサーバと同じ権限で動くので、ほかのプログラムを起動するときと同じく、信頼できるコードだけを指定してください。リクエストから関数を指定したり変えたりはできません。`usage.prompt_tokens` が数えるのは前処理した prompt のトークンです。関数が例外を出すか `str` 以外を返すと、そのリクエストは 500 になり、原因はサーバのログに出ます。指定しなければ(既定)、トークン化と返す文字列は上で説明したとおりです。
+import したモジュールのコードは、サーバのプロセスでサーバと同じ権限で動くので、ほかのプログラムを起動するときと同じく、信頼できるコードだけを指定してください。リクエストから関数を指定したり変えたりはできません。`usage.prompt_tokens` が数えるのは、前処理した prompt のトークンと、その前に置くトークンです。関数が例外を出すか `str` 以外を返すと、そのリクエストは 500 になり、原因はサーバのログに出ます。指定しなければ(既定)、トークン化と返す文字列は上で説明したとおりです。
 
 ライブラリには、大文字を戻す後処理 `staticlm.truecasing:restore_case` が 1 つ付いています(費用と戻せるものは[大文字を戻す](generation.md#大文字を戻す)を参照)。サーバは引数を読むときにこれを import し、その時点で、言語モデルより先に、最初のリクエストが来る前にモデル(約 0.9 秒、520 MB)を読み込みます。`truecase` の extra がなければ、`postprocess` の名前と入れるべきパッケージを示すエラーで起動が止まります。
 

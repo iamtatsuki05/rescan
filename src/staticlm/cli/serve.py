@@ -122,7 +122,7 @@ class CompletionChoice(BaseModel):
 
 
 class CompletionUsage(BaseModel):
-    prompt_tokens: int
+    prompt_tokens: int = Field(description='The ids fed to the model for the prompts, their start tokens included.')
     completion_tokens: int = Field(description='The new tokens of all the choices, the end tokens included.')
     total_tokens: int
 
@@ -204,7 +204,9 @@ class Engine:
             # A shallow copy of the backend shares the weights (the torch module, the ONNX Runtime session, whose
             # run is thread-safe) and keeps its own cache, which the backend replaces at each reset.
             loaded = self.generator
-            generator = StaticLMGenerator(copy.copy(loaded.backend), loaded.generation_config, loaded.max_positions)
+            generator = StaticLMGenerator(
+                copy.copy(loaded.backend), loaded.generation_config, loaded.max_positions, loaded.config
+            )
             self._local.generator = generator
         return generator.continuations(
             generation.rows,
@@ -479,7 +481,9 @@ def build_app(generator: StaticLMGenerator, tokenizer: PreTrainedTokenizerBase, 
             The arguments of `staticlm serve`. `/v1/models` lists `model_name_or_path` as the model's id, which a
             request's `model` must equal when it is set. `preprocess` and `postprocess` are imported here.
     """
-    text_generator = StaticLMTextGenerator(generator, tokenizer, **args.text_processors())
+    text_generator = StaticLMTextGenerator(
+        generator, tokenizer, **args.text_processors(), add_start_token=args.add_start_token
+    )
     model_id = args.model_name_or_path
     max_client_batch_size = args.max_client_batch_size
     engine = (
@@ -528,7 +532,7 @@ def build_app(generator: StaticLMGenerator, tokenizer: PreTrainedTokenizerBase, 
         # In a worker thread, so that a long prompt does not hold up the other requests.
         ids = await asyncio.to_thread(text_generator.encode, prompts)
         for number, row in enumerate(ids):
-            if not row:
+            if len(row) == len(text_generator.start_ids):
                 after = ' after preprocess' if args.preprocess is not None else ''
                 raise _RequestError(400, f'prompt {number} has no tokens{after}')
             # The last new token is returned, not fed back, so it takes no position.

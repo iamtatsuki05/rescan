@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from typing import Any
 
@@ -83,3 +84,29 @@ def test_without_special_tokens_a_causal_model_trains_on_any_tokenizer(
     _static_model(train_config, family)
 
     train(parse(train_config | {'add_special_tokens': False, 'max_steps': 1}))
+
+
+@pytest.mark.parametrize(
+    ('family', 'add_special_tokens', 'append_eos_token', 'start'),
+    [
+        ('bert', True, False, 2),
+        ('bert', False, False, None),
+        ('llama', True, True, 1),
+        ('t5', True, False, None),
+        ('gpt2', False, True, None),
+    ],
+)
+def test_training_records_what_every_text_began_with(
+    train_config: dict[str, Any],
+    parse: Parse,
+    family: str,
+    add_special_tokens: bool,
+    append_eos_token: bool,
+    start: int | None,
+) -> None:
+    _static_model(train_config, family)
+    settings = {'add_special_tokens': add_special_tokens, 'append_eos_token': append_eos_token, 'max_steps': 1}
+
+    saved = train(parse(train_config | settings))
+
+    assert json.loads((saved / 'config.json').read_text())['text_start_token_id'] == start

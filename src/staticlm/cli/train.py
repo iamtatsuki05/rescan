@@ -41,7 +41,7 @@ from staticlm.models.static_lm.modeling_static_lm import (
     require_packing_support,
 )
 from staticlm.sources import SourceStream, build_sources
-from staticlm.special_tokens import appended_eos_token, text_boundary_tokens
+from staticlm.special_tokens import TEXT_START_TOKEN_ID, appended_eos_token, text_boundary_tokens
 from staticlm.static_table import load_static_table
 from staticlm.tensor_parallel import shard_model
 from staticlm.trainer import StaticLMTrainer
@@ -136,6 +136,8 @@ class TrainingInputs(NamedTuple):
     end_token: int | None
     """The id every training text ends in (`text_end_token`), for a causal model with `add_special_tokens` or
     `append_eos_token`; else none."""
+    start_token: int | None
+    """The id every training text begins with, for a causal model with `add_special_tokens`; else none."""
 
 
 def log_model(model: PreTrainedModel, log: logging.Logger = logger) -> None:
@@ -164,9 +166,11 @@ def build_training_inputs(
     # Before tokenizing, so that a packed collator stops a tokenizer without a pad token at once.
     data_collator = build_collator(tokenizer, data_args)
     # Before any data is read, so that texts that would end in no token stop the run at once.
-    end_token = None
+    end_token = start_token = None
     if (data_args.add_special_tokens or data_args.append_eos_token) and model.can_generate():
         end_token = text_end_token(tokenizer, data_args)
+    if data_args.add_special_tokens and model.can_generate():
+        start_token = text_boundary_tokens(tokenizer).start
     block_size = resolve_block_size(
         data_args.block_size, getattr(model.config.get_text_config(), 'max_position_embeddings', None)
     )
@@ -184,7 +188,7 @@ def build_training_inputs(
     if data_args.packing:
         # The collator reads seq_lengths, which the model's forward does not take and the Trainer would drop.
         args.remove_unused_columns = False
-    return TrainingInputs(tokenizer, data_collator, train_dataset, eval_dataset, end_token)
+    return TrainingInputs(tokenizer, data_collator, train_dataset, eval_dataset, end_token, start_token)
 
 
 def text_end_token(tokenizer: PreTrainedTokenizerBase, data_args: DataTrainingArguments) -> int:
@@ -262,6 +266,9 @@ def build_trainer(arguments: ParsedArguments) -> StaticLMTrainer:
     if inputs.end_token is not None:
         # Every text of the training data ends in this token, so generate stops where the model writes one.
         model.generation_config.eos_token_id = inputs.end_token
+    if model.can_generate():
+        # What a prompt starts with at generation (prompt_start_ids): null where the texts began with no token.
+        setattr(model.config, TEXT_START_TOKEN_ID, inputs.start_token)
     trainer = StaticLMTrainer(
         model=model,
         args=args,

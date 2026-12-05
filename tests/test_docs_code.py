@@ -141,8 +141,12 @@ def causal_model(static_model: Path, directory: Path) -> None:
 
     from staticlm import StaticLMForCausalLM
 
-    StaticLMForCausalLM.from_model2vec(str(static_model), text_config=SMALL_GPT2).save_pretrained(directory)
-    AutoTokenizer.from_pretrained(static_model).save_pretrained(directory)
+    model = StaticLMForCausalLM.from_model2vec(str(static_model), text_config=SMALL_GPT2)
+    tokenizer = AutoTokenizer.from_pretrained(static_model)
+    # As staticlm train records it for texts that began with [CLS], as the pages' trained models did.
+    model.config.text_start_token_id = tokenizer.cls_token_id
+    model.save_pretrained(directory)
+    tokenizer.save_pretrained(directory)
 
 
 def masked_model(static_model: Path, directory: Path) -> None:

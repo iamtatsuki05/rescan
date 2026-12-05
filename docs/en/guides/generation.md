@@ -3,14 +3,18 @@
 `StaticLMGenerator` generates text with a saved `StaticLMForCausalLM` on a backend you pick by name. The `onnx` backend runs the model exported to ONNX in ONNX Runtime, which makes a decode step faster on a CPU than PyTorch and, for a float32 checkpoint, gives the same greedy tokens.
 
 ```python
+import numpy as np
 from transformers import AutoTokenizer
 
 from staticlm import StaticLMGenerator
+from staticlm.special_tokens import prompt_start_ids
 
 tokenizer = AutoTokenizer.from_pretrained('path/to/model')
 generator = StaticLMGenerator.from_pretrained('path/to/model', backend='onnx')
-# Without [SEP] at the end of the prompt, which the tokenizer adds by default.
-ids = tokenizer(['The weather is'], add_special_tokens=False, return_tensors='np')['input_ids']
+# As the training texts began: the start token the model records ([CLS] for potion trained with special tokens,
+# none without), then the prompt, without the [SEP] the tokenizer would put after it.
+start = prompt_start_ids(generator.config, tokenizer, add_start_token=None)
+ids = np.array([[*start, *tokenizer('The weather is', add_special_tokens=False)['input_ids']]])
 print(tokenizer.batch_decode(generator.generate(ids, max_new_tokens=64)))
 ```
 
@@ -48,7 +52,9 @@ text_generator = StaticLMTextGenerator.from_pretrained(
 print(text_generator(['What is the capital of France?'], max_new_tokens=32))
 ```
 
-In order, a prompt goes through `preprocess`, then the tokenizer without special tokens (its normalizer lower-cases it); the model continues it; the new tokens up to the end token are decoded as what they add to the decoded prompt, with `skip_special_tokens=True`, so that WordPiece's spaces and joined word pieces are in place; and that text goes through `postprocess`. The call returns one completion per prompt, without the prompt. Without `preprocess` and `postprocess`, the text is exactly what the tokenizer and `generate` calls at the top of this page give, decoded that way. Each function takes and returns one `str`; one that returns another type raises `TypeError`, which names it. The call takes the arguments of `generate` (`do_sample`, `temperature`, `top_k`, `top_p`, `eos_token_id`, `seed`); prompts of one token length are generated as one batch, as on the server.
+In order, a prompt goes through `preprocess`, then the tokenizer without special tokens (its normalizer lower-cases it), and gets in front the token every training text began with (`[CLS]` for potion trained with `add_special_tokens: true`, the BOS of a Llama tokenizer, nothing for a model trained with `add_special_tokens: false`; never the end token); the model continues it; the new tokens up to the end token are decoded as what they add to the decoded prompt, with `skip_special_tokens=True`, so that WordPiece's spaces and joined word pieces are in place; and that text goes through `postprocess`. The call returns one completion per prompt, without the prompt. Without `preprocess` and `postprocess`, the text is exactly what the tokenizer and `generate` calls at the top of this page give, decoded that way. Each function takes and returns one `str`; one that returns another type raises `TypeError`, which names it. The call takes the arguments of `generate` (`do_sample`, `temperature`, `top_k`, `top_p`, `eos_token_id`, `seed`); prompts of one token length are generated as one batch, as on the server.
+
+Which token that is, `staticlm train` records in the model's `config.json` as `text_start_token_id` (`null` where the texts began with no special token), and `StaticLMTextGenerator` and `staticlm serve` follow it. `add_start_token=True` or `False` (`--add_start_token true` or `false` on the server) overrides the record. A model without the record, trained before it existed or by another trainer (`python -m staticlm_research.train` writes none), is refused until you pass one: `True` if it was trained with `add_special_tokens: true`, as this project's FineWeb models were, `False` if with `false`. Calls that pass ids (`StaticLMGenerator.generate`, `model.generate`) take them as given.
 
 What the functions are not:
 

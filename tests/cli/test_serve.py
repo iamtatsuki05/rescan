@@ -2,6 +2,7 @@
 test_serve_arguments.py."""
 
 import asyncio
+import json
 import threading
 from pathlib import Path
 from typing import Any
@@ -53,9 +54,10 @@ def _client(app: Any) -> TestClient:
 
 
 def _expected(path: Path, prompt: str, max_new_tokens: int, backend: str = 'torch', **settings: Any) -> str:
-    """What `StaticLMGenerator.generate` adds to the text of `prompt`, tokenized as the generation guide does."""
+    """What `StaticLMGenerator.generate` adds to the text of `prompt`, tokenized as the generation guide does:
+    [CLS], as every training text begins, then the prompt's tokens."""
     tokenizer = AutoTokenizer.from_pretrained(path)
-    ids = tokenizer([prompt], add_special_tokens=False, return_tensors='np')['input_ids']
+    ids = np.array([[tokenizer.cls_token_id, *tokenizer(prompt, add_special_tokens=False)['input_ids']]])
     generator = StaticLMGenerator.from_pretrained(str(path), backend=backend)
     out = generator.generate(ids, max_new_tokens=max_new_tokens, **settings)
     before, whole = tokenizer.batch_decode([ids[0].tolist(), out[0].tolist()], skip_special_tokens=True)
@@ -103,7 +105,8 @@ def test_a_completion_has_the_tokens_of_generate(
             'logprobs': None,
         }
     ]
-    assert body['usage'] == {'prompt_tokens': 3, 'completion_tokens': 12, 'total_tokens': 15}
+    # The prompt's 3 tokens and the [CLS] before them.
+    assert body['usage'] == {'prompt_tokens': 4, 'completion_tokens': 12, 'total_tokens': 16}
 
 
 def test_a_completion_stops_at_the_end_token(tmp_path: Path) -> None:
@@ -138,7 +141,7 @@ def test_the_text_joins_the_prompt_into_the_decoded_whole(tmp_path: Path) -> Non
         'text'
     ]
 
-    ids = tokenizer('the history of', add_special_tokens=False)['input_ids']
+    ids = [tokenizer.cls_token_id, *tokenizer('the history of', add_special_tokens=False)['input_ids']]
     out = StaticLMGenerator.from_pretrained(str(tmp_path)).generate([ids], max_new_tokens=8)
     assert 'the history of' + text == tokenizer.decode(out[0].tolist(), skip_special_tokens=True)
     assert '##' not in text
@@ -152,8 +155,8 @@ def test_a_list_of_prompts_and_n_give_a_choice_each_in_order(model: Path) -> Non
     expected = [_expected(model, prompt, 6) for prompt in PROMPTS for _ in range(2)]
     assert [choice['text'] for choice in body['choices']] == expected
     assert [choice['index'] for choice in body['choices']] == list(range(8))
-    # Each prompt's tokens count once, as OpenAI counts them; each choice's new tokens count.
-    assert body['usage'] == {'prompt_tokens': 10, 'completion_tokens': 48, 'total_tokens': 58}
+    # Each prompt's tokens and its [CLS] count once, as OpenAI counts them; each choice's new tokens count.
+    assert body['usage'] == {'prompt_tokens': 14, 'completion_tokens': 48, 'total_tokens': 62}
 
 
 def test_n_samples_differ_and_a_seed_repeats_them(model: Path) -> None:
@@ -217,13 +220,14 @@ def test_an_invalid_request_is_a_400_that_says_why(model: Path, body: dict[str, 
 
 def test_a_prompt_and_max_tokens_must_fit_the_positions(model: Path) -> None:
     client = _client(_app(model))
-    fits = client.post('/v1/completions', json={'prompt': PROMPTS[0], 'max_tokens': MAX_POSITIONS - 2})
-    too_long = client.post('/v1/completions', json={'prompt': PROMPTS[0], 'max_tokens': MAX_POSITIONS - 1})
+    # The prompt's 3 tokens after [CLS].
+    fits = client.post('/v1/completions', json={'prompt': PROMPTS[0], 'max_tokens': MAX_POSITIONS - 3})
+    too_long = client.post('/v1/completions', json={'prompt': PROMPTS[0], 'max_tokens': MAX_POSITIONS - 2})
 
     assert fits.status_code == 200
     assert too_long.status_code == 400
     assert too_long.json()['error']['message'] == (
-        f'prompt 0 has 3 tokens; with max_tokens={MAX_POSITIONS - 1} they need {MAX_POSITIONS + 1} positions, but '
+        f'prompt 0 has 4 tokens; with max_tokens={MAX_POSITIONS - 2} they need {MAX_POSITIONS + 1} positions, but '
         f'the model has {MAX_POSITIONS}'
     )
 
@@ -462,7 +466,7 @@ class _Gate:
 def test_requests_past_max_concurrent_requests_are_a_503(model: Path) -> None:
     loaded = StaticLMGenerator.from_pretrained(str(model))
     gate = _Gate(loaded.backend)
-    generator = StaticLMGenerator(gate, loaded.generation_config, loaded.max_positions)  # type: ignore[arg-type]
+    generator = StaticLMGenerator(gate, loaded.generation_config, loaded.max_positions, loaded.config)  # type: ignore[arg-type]
     app = _app(model, generator=generator, max_running_requests=1, max_concurrent_requests=2)
 
     async def run() -> list[httpx.Response]:
@@ -525,8 +529,8 @@ def test_text_processors_run_around_the_tokenizer_as_in_python(
     expected = [text for text in python(PROMPTS[:2], max_new_tokens=6) for _ in range(2)]
     assert [choice['text'] for choice in body['choices']] == expected
     assert [choice['text'][: len(PROMPTS[0]) + 2] for choice in body['choices'][:2]] == [f'[{PROMPTS[0]}]'] * 2
-    # The preprocessed prompts are what the model read: one more word each.
-    assert body['usage']['prompt_tokens'] == len(PROMPTS[0].split()) + len(PROMPTS[1].split()) + 2
+    # The preprocessed prompts are what the model read: one more word each, after [CLS].
+    assert body['usage']['prompt_tokens'] == len(PROMPTS[0].split()) + len(PROMPTS[1].split()) + 2 * 2
 
 
 def test_a_text_processor_that_returns_no_text_is_a_500(model: Path) -> None:
@@ -534,3 +538,22 @@ def test_a_text_processor_that_returns_no_text_is_a_500(model: Path) -> None:
     client = TestClient(app, base_url='http://localhost', raise_server_exceptions=False)
 
     assert client.post('/v1/completions', json={'prompt': PROMPTS[0], 'max_tokens': 2}).status_code == 500
+
+
+def _without_record(model: Path) -> None:
+    config = json.loads((model / 'config.json').read_text())
+    del config['text_start_token_id']
+    (model / 'config.json').write_text(json.dumps(config))
+
+
+def test_a_model_without_the_start_record_needs_add_start_token(model: Path) -> None:
+    _without_record(model)
+
+    with pytest.raises(ValueError, match='pass add_start_token true if the model was trained with add_special_tokens'):
+        _app(model)
+
+    body = {'prompt': PROMPTS[0], 'max_tokens': 2}
+    with_cls = _client(_app(model, add_start_token=True)).post('/v1/completions', json=body).json()
+    without = _client(_app(model, add_start_token=False)).post('/v1/completions', json=body).json()
+    assert (with_cls['usage']['prompt_tokens'], without['usage']['prompt_tokens']) == (4, 3)
+    assert with_cls['choices'][0]['text'] == _expected(model, PROMPTS[0], 2)

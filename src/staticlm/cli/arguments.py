@@ -562,6 +562,15 @@ class ServeArguments(BackendArguments):
             'preprocess is. Unset, the decoded text is returned.'
         ),
     ] = None
+    add_start_token: Annotated[
+        bool | None,
+        Field(
+            description='Put the token the tokenizer puts before a text ([CLS] for potion) before every prompt. '
+            "Unset, the model's config decides (text_start_token_id in config.json, which staticlm train records); a "
+            'model without that record is refused at start: pass true if it was trained with add_special_tokens '
+            'true, false if with false.'
+        ),
+    ] = None
     backend: Annotated[
         BackendName,
         Field(

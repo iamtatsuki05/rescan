@@ -3,14 +3,18 @@
 `StaticLMGenerator` は、保存した `StaticLMForCausalLM` で、名前で選んだ backend を使って文を生成します。`onnx` の backend は ONNX に書き出したモデルを ONNX Runtime で動かすもので、CPU での decode の 1 step が PyTorch より速く、float32 の checkpoint なら greedy で同じトークン列を返します。
 
 ```python
+import numpy as np
 from transformers import AutoTokenizer
 
 from staticlm import StaticLMGenerator
+from staticlm.special_tokens import prompt_start_ids
 
 tokenizer = AutoTokenizer.from_pretrained('path/to/model')
 generator = StaticLMGenerator.from_pretrained('path/to/model', backend='onnx')
-# tokenizer が既定で付ける [SEP] を prompt の末尾に付けない。
-ids = tokenizer(['The weather is'], add_special_tokens=False, return_tensors='np')['input_ids']
+# 学習のテキストと同じ始まり方にする: モデルが記録した開始トークン(特殊トークン付きで学習した potion では [CLS]、
+# 特殊トークンなしならなし)、続けて prompt。後ろに付く [SEP] は付けない。
+start = prompt_start_ids(generator.config, tokenizer, add_start_token=None)
+ids = np.array([[*start, *tokenizer('The weather is', add_special_tokens=False)['input_ids']]])
 print(tokenizer.batch_decode(generator.generate(ids, max_new_tokens=64)))
 ```
 
@@ -48,7 +52,9 @@ text_generator = StaticLMTextGenerator.from_pretrained(
 print(text_generator(['What is the capital of France?'], max_new_tokens=32))
 ```
 
-処理の順は次のとおりです。prompt は `preprocess` を通り、特殊トークンなしで tokenizer にかけられます(tokenizer の normalizer が小文字にします)。モデルがその続きを生成し、終了トークンまでの新しいトークンを、decode した prompt に加わる文字列として `skip_special_tokens=True` で decode します。こうすると WordPiece の空白や単語の断片のつながりが正しくなります。その文字列が `postprocess` を通ります。返り値は prompt ごとに 1 つの completion で、prompt は含みません。`preprocess` と `postprocess` を渡さなければ、このページの冒頭の tokenizer と `generate` の呼び出しを同じ方法で decode した文字列と完全に同じです。どちらの関数も `str` を 1 つ受け取って 1 つ返します。ほかの型を返すと、その関数の名前を挙げた `TypeError` になります。呼び出しには `generate` の引数(`do_sample`、`temperature`、`top_k`、`top_p`、`eos_token_id`、`seed`)を渡せます。トークン数が同じ prompt は、サーバと同じく 1 つの batch で生成します。
+処理の順は次のとおりです。prompt は `preprocess` を通り、特殊トークンなしで tokenizer にかけられます(tokenizer の normalizer が小文字にします)。その前に、学習の各テキストの先頭にあったトークンを置きます(`add_special_tokens: true` で学習した potion のモデルでは `[CLS]`、Llama の tokenizer では BOS、`add_special_tokens: false` で学習したモデルではなし。終了トークンは付けません)。モデルがその続きを生成し、終了トークンまでの新しいトークンを、decode した prompt に加わる文字列として `skip_special_tokens=True` で decode します。こうすると WordPiece の空白や単語の断片のつながりが正しくなります。その文字列が `postprocess` を通ります。返り値は prompt ごとに 1 つの completion で、prompt は含みません。`preprocess` と `postprocess` を渡さなければ、このページの冒頭の tokenizer と `generate` の呼び出しを同じ方法で decode した文字列と完全に同じです。どちらの関数も `str` を 1 つ受け取って 1 つ返します。ほかの型を返すと、その関数の名前を挙げた `TypeError` になります。呼び出しには `generate` の引数(`do_sample`、`temperature`、`top_k`、`top_p`、`eos_token_id`、`seed`)を渡せます。トークン数が同じ prompt は、サーバと同じく 1 つの batch で生成します。
+
+どのトークンかは、`staticlm train` がモデルの `config.json` に `text_start_token_id` として記録します(特殊トークンなしで始まったテキストなら `null`)。`StaticLMTextGenerator` と `staticlm serve` はこの記録に従います。`add_start_token=True` か `False`(サーバでは `--add_start_token true` か `false`)を渡すと、記録より優先します。記録がないモデル(記録ができる前に学習したモデルや、別の trainer で学習したモデル。`python -m staticlm_research.train` は書きません)は、どちらかを渡すまで受け付けません。`add_special_tokens: true` で学習したモデル(このプロジェクトの FineWeb のモデルはこちら)なら `True`、`false` なら `False` です。id を渡す呼び出し(`StaticLMGenerator.generate`、`model.generate`)は、渡した id をそのまま使います。
 
 この 2 つの関数は、次のものとは別です。
 
